@@ -234,15 +234,6 @@ When the model row already has a suitability COG on the server, **`PUT /models/{
      data/sdm_models/myotis_daubentonii_in_flight/package.json)"
    ```
 
-   For a whole published run (17 Sheffield Bats models), rebuild every row:
-
-   ```bash
-   uv run python scripts/build_model_metadata_from_package.py \
-     --models-dir data/sdm_models/runs/<run_id>
-   ```
-
-   Then `PUT` each catalog UUID with **`metadata` only** (omit `file` and `serialized_model_file`) so Layer details can read the new keys.
-
 2. Resolve the catalog UUID (example: *Myotis daubentonii* — *In flight*):
 
    ```bash
@@ -258,6 +249,92 @@ When the model row already has a suitability COG on the server, **`PUT /models/{
      --form-string "metadata=${META}" \
      -F "serialized_model_file=@data/sdm_models/myotis_daubentonii_in_flight/model.pkl"
    ```
+
+### 6.5.1 Refresh held-out cut-off stats on already-published models (no retrain)
+
+`scripts/build_model_metadata_from_package.py` only prints `ModelMetadata` JSON. It does **not** write to the catalog. Published rows are updated with the existing **`PUT /models/{id}`** path, sending **`metadata` only** (omit `file` and `serialized_model_file`). No `sdm train` and no new COG.
+
+Use the training run that produced the published packages. Each `{model_id}/` folder needs `package.json` plus `thresholds.json` and/or `validation_scores.parquet`. Prefer `data/sdm_models/runs/<run_id>` when that is the run on disk; otherwise `data/sdm_models` if those 17 packages sit there.
+
+1. Confirm artefacts (expect 17 package folders, each with scores and a cut-off file unless the model is `model_limited`):
+
+   ```bash
+   export RUN_DIR="data/sdm_models/runs/<run_id>"
+   ls "$RUN_DIR"/*/package.json
+   ls "$RUN_DIR"/*/thresholds.json "$RUN_DIR"/*/validation_scores.parquet
+   ```
+
+2. Rebuild metadata JSON locally (stdout only; does not touch the catalog):
+
+   ```bash
+   mkdir -p temp/hsm_metadata_refresh
+   uv run python scripts/build_model_metadata_from_package.py \
+     --models-dir "$RUN_DIR" \
+     > temp/hsm_metadata_refresh/rows.jsonl
+   ```
+
+   Each line is `{"model_id": "...", "metadata": { ... }}`. Spot-check that `training_metrics_json` contains `presence_capture` and `background_suitable` (model-limited rows omit them):
+
+   ```bash
+   jq -r '.metadata.extras.training_metrics_json' temp/hsm_metadata_refresh/rows.jsonl | head
+   ```
+
+3. Obtain an admin token ([Authentication](#2-authentication)), then list catalog rows:
+
+   ```bash
+   curl -sS "${BASE_URL}/models" -H "Authorization: Bearer ${TOKEN}" \
+     > temp/hsm_metadata_refresh/catalog.json
+   ```
+
+4. Match each rebuilt row to its catalog UUID by `species` + `activity` (from `package.json` / card title) and **PUT `metadata` only**:
+
+   ```bash
+   uv run python - <<'PY'
+   import json, os, subprocess
+   from pathlib import Path
+
+   base = os.environ["BASE_URL"].rstrip("/")
+   token = os.environ["TOKEN"]
+   catalog = json.loads(Path("temp/hsm_metadata_refresh/catalog.json").read_text())
+   by_pair = {(row["species"], row["activity"]): row["id"] for row in catalog}
+
+   for line in Path("temp/hsm_metadata_refresh/rows.jsonl").read_text().splitlines():
+       row = json.loads(line)
+       pkg = json.loads(row["metadata"]["extras"]["training_package_json"])
+       catalog_id = by_pair[(pkg["latin_name"], pkg["activity_type"])]
+       meta = json.dumps(row["metadata"], separators=(",", ":"))
+       subprocess.run(
+           [
+               "curl", "-sS", "--fail", "-X", "PUT", f"{base}/models/{catalog_id}",
+               "-H", f"Authorization: Bearer {token}",
+               "--form-string", f"metadata={meta}",
+           ],
+           check=True,
+       )
+       print("updated", pkg["latin_name"], pkg["activity_type"], catalog_id)
+   PY
+   ```
+
+   One-model equivalent:
+
+   ```bash
+   META="$(uv run python scripts/build_model_metadata_from_package.py \
+     "$RUN_DIR/myotis_daubentonii_in_flight/package.json")"
+   MODEL_ID="$(curl -sS "${BASE_URL}/models" \
+     | jq -r '.[] | select(.species=="Myotis daubentonii" and .activity=="In flight") | .id')"
+   curl -sS --fail -X PUT "${BASE_URL}/models/${MODEL_ID}" \
+     -H "Authorization: Bearer ${TOKEN}" \
+     --form-string "metadata=${META}"
+   ```
+
+5. Verify a catalog row now carries the new keys:
+
+   ```bash
+   curl -sS "${BASE_URL}/models/${MODEL_ID}" \
+     | jq -r '.metadata.extras.training_metrics_json | fromjson | {presence_capture, background_suitable, mean_cv_auc}'
+   ```
+
+Do not point these `PUT`s at the production catalog unless that refresh is intended. This repository change does not upload anything.
 
 **Checks before running:** every `feature_band_names` entry must exist on the parent project’s `environmental_band_definitions` (same names as training). Quick Python check:
 

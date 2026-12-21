@@ -29,17 +29,50 @@ def test_downloader(wcs_test_params):
     return WCSDownloader(**wcs_test_params)
 
 
-def test_downloader_initialization(wcs_test_params):
-    """Test basic downloader initialization."""
+_DESCRIBE_COVERAGE_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<wcs:CoverageDescription xmlns:wcs="http://www.opengis.net/wcs/2.0"
+                         xmlns:gml="http://www.opengis.net/gml/3.2">
+  <gml:boundedBy>
+    <gml:Envelope axisLabels="x y"
+                  srsName="http://www.opengis.net/def/crs/EPSG/0/27700">
+      <gml:lowerCorner>0 0</gml:lowerCorner>
+      <gml:upperCorner>1 1</gml:upperCorner>
+    </gml:Envelope>
+  </gml:boundedBy>
+</wcs:CoverageDescription>
+"""
+
+
+class _DescribeCoverageResponse:
+    content = _DESCRIBE_COVERAGE_XML
+
+    def raise_for_status(self) -> None:
+        return None
+
+
+def test_downloader_initialization(wcs_test_params, monkeypatch):
+    """Constructor stores WCS ids and tile size from DescribeCoverage.
+
+    Default CI must not call the live EA WCS: ``WCSDownloader.__init__``
+    fetches DescribeCoverage, and a provider timeout is not a constructor
+    bug. Live downloads stay on ``@pytest.mark.integration``.
+    """
+
+    def fake_get(url, params=None, timeout=None):
+        assert url == wcs_test_params["endpoint"]
+        assert params is not None
+        assert params["request"] == "DescribeCoverage"
+        assert params["coverageId"] == wcs_test_params["coverage_id"]
+        return _DescribeCoverageResponse()
+
+    monkeypatch.setattr("sdm.data.terrain.core.requests.get", fake_get)
     downloader = WCSDownloader(**wcs_test_params)
     assert downloader.endpoint == wcs_test_params["endpoint"]
     assert downloader.coverage_id == wcs_test_params["coverage_id"]
-    # Check that the downloader was initialized with correct attributes
-    assert hasattr(downloader, 'endpoint')
-    assert hasattr(downloader, 'coverage_id')
-    # Check tile dimensions
-    assert hasattr(downloader, 'tile_width')
-    assert hasattr(downloader, 'tile_height')
+    assert downloader.tile_width == 100
+    assert downloader.tile_height == 100
+    assert downloader.axis_labels == ["x", "y"]
+    assert downloader.native_crs.endswith("27700")
 
 
 @pytest.mark.integration
