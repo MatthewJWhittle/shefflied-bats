@@ -227,12 +227,21 @@ curl -sS -X PUT "${BASE_URL}/models/${MODEL_ID}" \
 
 When the model row already has a suitability COG on the server, **`PUT /models/{model_id}`** can refresh **only** the pickled pipeline and **`ModelMetadata`** — omit **`file`**.
 
-1. Build API metadata from the training package (maps `feature_names` → `analysis.feature_band_names`, copies CV metrics into `card`, embeds full training JSON into string **`extras.*`** fields for traceability):
+1. Build API metadata from the training package (maps `feature_names` → `analysis.feature_band_names`, copies CV metrics into `card`, embeds full training JSON into string **`extras.*`** fields for traceability). The script reads sibling `thresholds.json` / `validation_scores.parquet` so `extras.training_metrics_json` can include held-out `presence_capture` and `background_suitable` without retraining:
 
    ```bash
-   META="$(python scripts/build_model_metadata_from_package.py \
+   META="$(uv run python scripts/build_model_metadata_from_package.py \
      data/sdm_models/myotis_daubentonii_in_flight/package.json)"
    ```
+
+   For a whole published run (17 Sheffield Bats models), rebuild every row:
+
+   ```bash
+   uv run python scripts/build_model_metadata_from_package.py \
+     --models-dir data/sdm_models/runs/<run_id>
+   ```
+
+   Then `PUT` each catalog UUID with **`metadata` only** (omit `file` and `serialized_model_file`) so Layer details can read the new keys.
 
 2. Resolve the catalog UUID (example: *Myotis daubentonii* — *In flight*):
 
