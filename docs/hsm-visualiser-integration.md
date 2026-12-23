@@ -225,19 +225,20 @@ curl -sS -X PUT "${BASE_URL}/models/${MODEL_ID}" \
 
 ### 6.5 Pickle + metadata only (training `package.json`, no new COG)
 
-When the model row already has a suitability COG on the server, **`PUT /models/{model_id}`** can refresh **only** the pickled pipeline and **`ModelMetadata`** — omit **`file`**.
+When the model row already has a suitability COG on the server, **`PUT /models/{model_id}`** can refresh **only** the pickled pipeline and **`ModelMetadata`** — omit **`file`**. A set `metadata` field replaces the whole object. To add held-out cut-off stats on already-published rows, use the merge path in §6.5.1 rather than this adapter JSON.
 
-1. Build API metadata from the training package (maps `feature_names` → `analysis.feature_band_names`, copies CV metrics into `card`, embeds full training JSON into string **`extras.*`** fields for traceability):
+1. Build API metadata from the training package (maps `feature_names` → `analysis.feature_band_names`, copies CV metrics into `card`, embeds full training JSON into string **`extras.*`** fields for traceability). The script reads sibling `thresholds.json` / `validation_scores.parquet` so `extras.training_metrics_json` can include held-out `presence_capture` and `background_suitable` without retraining:
 
    ```bash
-   META="$(python scripts/build_model_metadata_from_package.py \
+   META="$(uv run python scripts/build_model_metadata_from_package.py \
      data/sdm_models/myotis_daubentonii_in_flight/package.json)"
    ```
 
-2. Resolve the catalog UUID (example: *Myotis daubentonii* — *In flight*):
+2. Resolve the catalog UUID by `training_model_id` (dashboard host; live activity is `Foraging`, not `In flight`):
 
    ```bash
-   curl -sS "${BASE_URL}/models" | jq -r '.[] | select(.species=="Myotis daubentonii" and .activity=="In flight") | .id'
+   curl -sS "https://hsm-dashboard-dev.web.app/api/models" \
+     | jq -r '.[] | select(.metadata.extras.training_model_id=="myotis_daubentonii_in_flight") | .id'
    ```
 
 3. **PUT** (admin Bearer token required):
@@ -249,6 +250,80 @@ When the model row already has a suitability COG on the server, **`PUT /models/{
      --form-string "metadata=${META}" \
      -F "serialized_model_file=@data/sdm_models/myotis_daubentonii_in_flight/model.pkl"
    ```
+
+### 6.5.1 Refresh held-out cut-off stats on already-published models (no retrain)
+
+`PUT /api/models/{id}` **replaces** the whole `metadata` object when the form field is set. A rebuilt adapter JSON from `scripts/build_model_metadata_from_package.py` is not a safe refresh payload: live rows also store `aggregation` (including the map cut-off), `ecology`, `taxon`, and `analysis.serialized_model_path`. Dropping those fields would break point inspection and can mark aggregation mask artefacts pending.
+
+Refresh copies the live catalog `metadata`, then writes only `presence_capture` and `background_suitable` into `extras.training_metrics_json`. Existing metric keys stay as published. No `sdm train` and no new COG. `scripts/refresh_catalog_threshold_metrics.py` writes the merged payloads locally; it does **not** PUT.
+
+Dashboard catalog:
+
+- List: `GET https://hsm-dashboard-dev.web.app/api/models`
+- Update: `PUT https://hsm-dashboard-dev.web.app/api/models/{id}`
+- Live `activity` labels are **`Foraging`** and **`Roosting`**. Package `activity_type` is `In flight` / `Roost`. Match on **`metadata.extras.training_model_id`**, not species + activity.
+
+Use the training run that **produced the published package**. Each `{model_id}/` folder needs that run’s `package.json` (identity must match `extras.training_package_json`) and `validation_scores.parquet`. Score at the catalog map cut-off (`metadata.aggregation.threshold.value`). An older `data/sdm_models` folder is usable only if it holds that same run’s package and scores. A later run’s scores describe a different model.
+
+The 17 packages currently cited on the live catalog have `artifacts: {model_pickle}` only and no `validation_scores.parquet`. Refresh cannot proceed until that published run’s held-out scores are on disk.
+
+1. Confirm the published run’s packages and scores:
+
+   ```bash
+   export RUN_DIR="data/sdm_models/runs/<published_run_id>"
+   ls "$RUN_DIR"/*/package.json
+   ls "$RUN_DIR"/*/validation_scores.parquet
+   ```
+
+2. Save the live catalog (unauthenticated GET works on the dashboard host):
+
+   ```bash
+   export API_BASE="https://hsm-dashboard-dev.web.app/api"
+   mkdir -p temp/hsm_metadata_refresh
+   curl -sS "${API_BASE}/models" > temp/hsm_metadata_refresh/catalog.json
+   jq -r '.[] | "\(.metadata.extras.training_model_id)\t\(.activity)\t\(.id)"' \
+     temp/hsm_metadata_refresh/catalog.json
+   ```
+
+3. Build merged metadata payloads locally (does not touch the catalog):
+
+   ```bash
+   uv run python scripts/refresh_catalog_threshold_metrics.py \
+     --catalog-json temp/hsm_metadata_refresh/catalog.json \
+     --models-dir "$RUN_DIR" \
+     --output-dir temp/hsm_metadata_refresh/payloads
+   ```
+
+   Each file is a full `metadata` object. Spot-check that `aggregation`, `ecology`, `taxon`, and `analysis.serialized_model_path` are unchanged, and that `training_metrics_json` gained only the two new keys:
+
+   ```bash
+   jq '{aggregation, ecology, taxon, serialized: .analysis.serialized_model_path,
+        metrics: (.extras.training_metrics_json | fromjson)}' \
+     temp/hsm_metadata_refresh/payloads/myotis_daubentonii_in_flight.metadata.json
+   ```
+
+4. Only when a catalog write is intended: obtain an admin token ([Authentication](#2-authentication)) and **PUT the merged metadata** (omit `file` and `serialized_model_file`):
+
+   ```bash
+   MODEL_ID="$(jq -r '.[] | select(.metadata.extras.training_model_id=="myotis_daubentonii_in_flight") | .id' \
+     temp/hsm_metadata_refresh/catalog.json)"
+   META="$(cat temp/hsm_metadata_refresh/payloads/myotis_daubentonii_in_flight.metadata.json)"
+   curl -sS --fail -X PUT "${API_BASE}/models/${MODEL_ID}" \
+     -H "Authorization: Bearer ${TOKEN}" \
+     --form-string "metadata=${META}"
+   ```
+
+5. Verify the catalog row still has the preserved fields and now carries the new keys:
+
+   ```bash
+   curl -sS "${API_BASE}/models/${MODEL_ID}" \
+     | jq '{activity, aggregation: .metadata.aggregation.threshold,
+            serialized: .metadata.analysis.serialized_model_path,
+            metrics: (.metadata.extras.training_metrics_json | fromjson
+                      | {presence_capture, background_suitable, mean_cv_auc})}'
+   ```
+
+Do not point these `PUT`s at the production catalog unless that refresh is intended. This repository change does not upload anything.
 
 **Checks before running:** every `feature_band_names` entry must exist on the parent project’s `environmental_band_definitions` (same names as training). Quick Python check:
 
@@ -317,6 +392,7 @@ Use coordinates **inside** the suitability raster extent (transform raster bound
 | `sdm/commands/modelling/predict_sdm_models.py` | Prediction paths and `get_model_id` usage. |
 | `sdm/commands/modelling/utils.py` | `get_model_id` implementation. |
 | `scripts/build_model_metadata_from_package.py` | Build API `ModelMetadata` JSON from `data/sdm_models/<model_id>/package.json`. |
+| `scripts/refresh_catalog_threshold_metrics.py` | Merge held-out cut-off stats into a copy of live catalog `metadata`; writes local payloads only. |
 | `notebooks/hsm_api_upload_training_packages.ipynb` | Batch **PUT** training packages to the API; uses `notebooks/.env.hsm` (gitignored; copy from `.env.hsm.example`) + `os.chdir(here())` + `load_dotenv`. |
 
 ---

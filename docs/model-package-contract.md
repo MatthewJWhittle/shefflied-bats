@@ -122,8 +122,18 @@ hsm-app expects multipart field **`metadata`** as JSON matching OpenAPI schema *
 | `metrics.mean_cv_auc` etc. | `card.primary_metric_type` / `card.primary_metric_value` (via adapter) |
 | `latin_name`, `activity_type`, `schema_version` | `card.title`, `card.summary`, `card.version` (via adapter) |
 | Full training record | `extras.*` string fields (traceability; optional for other consumers) |
+| `package.json` `metrics` plus held-out cut-off stats | `extras.training_metrics_json` |
 
-Reference adapter in this repo: `scripts/build_model_metadata_from_package.py` → `sdm.utils.hsm_metadata.model_metadata_from_package`.
+`training_metrics_json` keeps the training keys (`mean_cv_auc`, `std_cv_auc`, `n_cv_folds_valid`, `n_cv_folds_total`, `n_presence`, `n_background`, `training_success`, and any other keys already on `metrics`). When `{model_id}/thresholds.json` (or the run-level `thresholds.json`) publishes a cut-off, the adapter also adds:
+
+| Key | Meaning |
+|-----|---------|
+| `presence_capture` | Share of held-out presence scores at or above the published cut-off (0–1). Sensitivity at the map cut-off. |
+| `background_suitable` | Share of held-out background scores at or above the published cut-off (0–1). Present when `validation_scores.parquet` is available. |
+
+Values come from `evaluate_threshold` on `validation_scores.parquet` at the published cut-off. Model-limited packages (no cut-off) omit both keys. Existing keys stay unchanged when threshold artefacts are absent.
+
+Reference adapter in this repo: `scripts/build_model_metadata_from_package.py` → `sdm.utils.hsm_metadata.model_metadata_from_package`. The script rebuilds adapter `ModelMetadata` JSON from an existing package directory; it does not write to the catalog. To refresh already-published rows without retraining, copy the live catalog `metadata`, write only `presence_capture` and `background_suitable` into `extras.training_metrics_json`, and `PUT /api/models/{id}` with that full merged object (see [hsm-visualiser-integration.md](hsm-visualiser-integration.md) §6.5.1).
 
 ---
 
