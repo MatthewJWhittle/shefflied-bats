@@ -9,7 +9,11 @@ import pandas as pd
 import pytest
 
 from sdm.models.core.threshold import evaluate_threshold, write_run_thresholds
-from sdm.utils.hsm_metadata import model_metadata_from_package
+from sdm.utils.hsm_metadata import (
+    catalog_row_for_training_model_id,
+    merge_held_out_metrics_into_catalog_metadata,
+    model_metadata_from_package,
+)
 
 EXISTING_METRIC_KEYS = (
     "mean_cv_auc",
@@ -191,13 +195,32 @@ class TestTrainingMetricsWithThresholdArtefacts:
         write_run_thresholds(run_dir)
         (pkg_dir / "thresholds.json").unlink()
 
+        run_payload = json.loads((run_dir / "thresholds.json").read_text(encoding="utf-8"))
+        cutoff = run_payload["thresholds"]["demo_species_roost"]
+        expected = evaluate_threshold(
+            cutoff,
+            [0.2, 0.4, 0.6, 0.8, 1.0],
+            [0.1, 0.3, 0.5, 0.7],
+        )
         metrics = _metrics_json(
             model_metadata_from_package(pkg, package_dir=pkg_dir)
         )
-        assert "presence_capture" in metrics
-        assert "background_suitable" in metrics
-        assert 0.0 <= metrics["presence_capture"] <= 1.0
-        assert 0.0 <= metrics["background_suitable"] <= 1.0
+        assert metrics["presence_capture"] == pytest.approx(expected["presence_capture"])
+        assert metrics["background_suitable"] == pytest.approx(
+            expected["background_suitable"]
+        )
+
+    def test_scores_without_cutoff_keep_existing_keys(self, tmp_path: Path) -> None:
+        pkg_dir, pkg = _write_package_dir(
+            tmp_path, with_scores=True, with_thresholds=False
+        )
+        metrics = _metrics_json(
+            model_metadata_from_package(pkg, package_dir=pkg_dir)
+        )
+        for key in EXISTING_METRIC_KEYS:
+            assert metrics[key] == pkg["metrics"][key]
+        assert "presence_capture" not in metrics
+        assert "background_suitable" not in metrics
 
     def test_model_limited_omits_threshold_stats(self, tmp_path: Path) -> None:
         pkg_dir, pkg = _write_package_dir(
@@ -215,3 +238,99 @@ class TestTrainingMetricsWithThresholdArtefacts:
         assert "background_suitable" not in metrics
         for key in EXISTING_METRIC_KEYS:
             assert metrics[key] == pkg["metrics"][key]
+
+
+def _live_catalog_row(pkg: dict, *, cutoff: float = 0.5) -> dict:
+    return {
+        "id": "846ba14a-1481-4efc-ab1b-c7726927774c",
+        "species": pkg["latin_name"],
+        "activity": "Roosting",
+        "metadata": {
+            "aggregation": {
+                "threshold": {
+                    "value": cutoff,
+                    "rule": "pooled_oof_percentile",
+                }
+            },
+            "analysis": {
+                "feature_band_names": list(pkg["feature_names"]),
+                "serialized_model_path": "serialized_model.pkl",
+            },
+            "card": {"title": f"{pkg['latin_name']} — Roosting"},
+            "ecology": {"activity": "Roosting"},
+            "extras": {
+                "training_model_id": pkg["model_id"],
+                "training_metrics_json": json.dumps(
+                    pkg["metrics"], separators=(",", ":")
+                ),
+                "training_package_json": json.dumps(pkg, separators=(",", ":")),
+            },
+            "taxon": {"latin_name": pkg["latin_name"]},
+        },
+    }
+
+
+class TestCatalogMetadataMerge:
+    def test_match_uses_training_model_id_not_activity_label(self) -> None:
+        pkg = _package()
+        row = _live_catalog_row(pkg)
+        matched = catalog_row_for_training_model_id([row], pkg["model_id"])
+        assert matched["id"] == row["id"]
+        assert matched["activity"] == "Roosting"
+        assert pkg["activity_type"] == "Roost"
+
+    def test_merge_writes_only_new_metric_keys(self, tmp_path: Path) -> None:
+        pkg_dir, pkg = _write_package_dir(
+            tmp_path, with_scores=True, with_thresholds=False
+        )
+        row = _live_catalog_row(pkg, cutoff=0.5)
+        original = json.loads(json.dumps(row["metadata"]))
+        merged = merge_held_out_metrics_into_catalog_metadata(row, pkg_dir)
+
+        assert merged["aggregation"] == original["aggregation"]
+        assert merged["ecology"] == original["ecology"]
+        assert merged["taxon"] == original["taxon"]
+        assert merged["analysis"]["serialized_model_path"] == "serialized_model.pkl"
+        assert merged["analysis"] == original["analysis"]
+        assert merged["card"] == original["card"]
+
+        metrics = json.loads(merged["extras"]["training_metrics_json"])
+        expected = evaluate_threshold(
+            0.5,
+            [0.2, 0.4, 0.6, 0.8, 1.0],
+            [0.1, 0.3, 0.5, 0.7],
+        )
+        for key in EXISTING_METRIC_KEYS:
+            assert metrics[key] == pkg["metrics"][key]
+        assert metrics["presence_capture"] == pytest.approx(expected["presence_capture"])
+        assert metrics["background_suitable"] == pytest.approx(
+            expected["background_suitable"]
+        )
+        assert set(metrics) == set(EXISTING_METRIC_KEYS) | {
+            "presence_capture",
+            "background_suitable",
+        }
+        assert merged["extras"]["training_model_id"] == pkg["model_id"]
+        assert merged["extras"]["training_package_json"] == original["extras"][
+            "training_package_json"
+        ]
+
+    def test_merge_refuses_a_different_run(self, tmp_path: Path) -> None:
+        pkg_dir, pkg = _write_package_dir(
+            tmp_path, with_scores=True, with_thresholds=False
+        )
+        later = dict(pkg)
+        later["metrics"] = dict(pkg["metrics"])
+        later["metrics"]["mean_cv_auc"] = 0.91
+        (pkg_dir / "package.json").write_text(json.dumps(later), encoding="utf-8")
+        row = _live_catalog_row(pkg)
+        with pytest.raises(ValueError, match="does not match the published catalog package"):
+            merge_held_out_metrics_into_catalog_metadata(row, pkg_dir)
+
+    def test_merge_requires_scores_from_the_published_run(self, tmp_path: Path) -> None:
+        pkg_dir, pkg = _write_package_dir(
+            tmp_path, with_scores=False, with_thresholds=True
+        )
+        row = _live_catalog_row(pkg)
+        with pytest.raises(FileNotFoundError, match="validation_scores.parquet"):
+            merge_held_out_metrics_into_catalog_metadata(row, pkg_dir)

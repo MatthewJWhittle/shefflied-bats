@@ -7,9 +7,11 @@ Run from project root (after ``cd`` there) so ``sdm`` is importable:
 
 When ``thresholds.json`` and/or ``validation_scores.parquet`` sit next to
 ``package.json`` (or in the parent run folder), ``training_metrics_json``
-includes held-out ``presence_capture`` and ``background_suitable``. Rebuild
-the JSON from existing packages to refresh already-published catalog rows;
-retraining is not required.
+includes held-out ``presence_capture`` and ``background_suitable``. This
+script prints adapter metadata for a new upload. It is not a safe catalog
+refresh payload: ``PUT`` replaces the whole metadata object. Use
+``scripts/refresh_catalog_threshold_metrics.py`` to merge the new keys into
+live catalog rows.
 
 Batch a whole run (one JSON object per line: ``model_id`` + ``metadata``):
 

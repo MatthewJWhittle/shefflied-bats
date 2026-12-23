@@ -133,7 +133,7 @@ hsm-app expects multipart field **`metadata`** as JSON matching OpenAPI schema *
 
 Values come from `evaluate_threshold` on `validation_scores.parquet` at the published cut-off. Model-limited packages (no cut-off) omit both keys. Existing keys stay unchanged when threshold artefacts are absent.
 
-Reference adapter in this repo: `scripts/build_model_metadata_from_package.py` → `sdm.utils.hsm_metadata.model_metadata_from_package`. The script rebuilds `ModelMetadata` JSON from an existing package directory; it does not write to the catalog. To refresh already-published rows without retraining, `PUT /models/{id}` with the rebuilt `metadata` only (see [hsm-visualiser-integration.md](hsm-visualiser-integration.md) §6.5.1).
+Reference adapter in this repo: `scripts/build_model_metadata_from_package.py` → `sdm.utils.hsm_metadata.model_metadata_from_package`. The script rebuilds adapter `ModelMetadata` JSON from an existing package directory; it does not write to the catalog. To refresh already-published rows without retraining, copy the live catalog `metadata`, write only `presence_capture` and `background_suitable` into `extras.training_metrics_json`, and `PUT /api/models/{id}` with that full merged object (see [hsm-visualiser-integration.md](hsm-visualiser-integration.md) §6.5.1).
 
 ---
 
